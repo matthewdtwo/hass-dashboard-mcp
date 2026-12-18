@@ -1,0 +1,22 @@
+[project]
+name = "hass-dashboard-mcp"
+version = "0.1.0"
+description = "Local MCP server for managing Home Assistant Lovelace dashboards via the WebSocket API"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.0.0",
+    "websockets>=13.0",
+]
+
+[project.scripts]
+hass-dashboard-mcp = "hass_dashboard_mcp.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
