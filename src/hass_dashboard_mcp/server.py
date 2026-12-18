@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -10,9 +13,36 @@ from .client import HassClient
 
 mcp = MCPServer("hass-dashboard-mcp")
 
+MAX_INLINE_BYTES = 400_000
+
 
 def _client() -> HassClient:
     return HassClient()
+
+
+def _guard_large_result(result: Any, max_bytes: int = MAX_INLINE_BYTES) -> Any:
+    """Spill oversized JSON results to a temp file to avoid stdio JSON-RPC frame errors."""
+    if result is None:
+        return result
+    encoded = json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return result
+
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        prefix="hass_dashboard_mcp_",
+        suffix=".json",
+        delete=False,
+    ) as tmp:
+        tmp.write(encoded)
+        file_path = tmp.name
+
+    return {
+        "truncated": True,
+        "size_bytes": len(encoded),
+        "file_path": file_path,
+        "note": "Response exceeded stdio frame limit and was written to file_path.",
+    }
 
 
 @mcp.tool()
@@ -44,7 +74,7 @@ async def get_dashboard_config(
     if force:
         payload["force"] = True
     result = await _client().send_command("lovelace/config", **payload)
-    return result or {}
+    return _guard_large_result(result or {})
 
 
 @mcp.tool()
@@ -68,6 +98,68 @@ async def save_dashboard_config(
         payload["url_path"] = url_path
     await _client().send_command("lovelace/config/save", **payload)
     return {"saved": True, "url_path": url_path}
+
+
+@mcp.tool()
+async def save_dashboard_config_from_file(
+    file_path: str,
+    url_path: str | None = None,
+) -> dict[str, Any]:
+    """Save/replace a dashboard's Lovelace config by reading JSON from a local file.
+
+    Useful for large multi-view dashboards that are impractical to pass inline.
+
+    Args:
+        file_path: Path to a local JSON file containing the full Lovelace config object.
+        url_path: Dashboard URL path (e.g. 'dashboard-experimental'). Omit or pass null
+            for the default Overview dashboard.
+    """
+    resolved = Path(file_path).expanduser().resolve()
+    config = json.loads(resolved.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError("JSON file must contain a top-level object.")
+
+    payload: dict[str, Any] = {"config": config}
+    if url_path is not None:
+        payload["url_path"] = url_path
+    await _client().send_command("lovelace/config/save", **payload)
+    return {"saved": True, "url_path": url_path, "file_path": str(resolved)}
+
+
+@mcp.tool()
+async def save_dashboard_view(
+    view_index: int,
+    view: dict[str, Any],
+    url_path: str | None = None,
+) -> dict[str, Any]:
+    """Update a single view in a storage-mode dashboard without resending other views.
+
+    Args:
+        view_index: Zero-based index of the view to replace in config['views'].
+        view: Full Lovelace view object.
+        url_path: Dashboard URL path (e.g. 'dashboard-experimental'). Omit or pass null
+            for the default Overview dashboard.
+    """
+    if not isinstance(view, dict):
+        raise ValueError("view must be a JSON object.")
+
+    client = _client()
+    get_payload: dict[str, Any] = {}
+    if url_path is not None:
+        get_payload["url_path"] = url_path
+    config = await client.send_command("lovelace/config", **get_payload) or {}
+    views = list(config.get("views") or [])
+    if view_index < 0 or view_index >= len(views):
+        raise IndexError(f"view_index {view_index} out of range (0..{len(views) - 1}).")
+
+    views[view_index] = view
+    config["views"] = views
+
+    save_payload: dict[str, Any] = {"config": config}
+    if url_path is not None:
+        save_payload["url_path"] = url_path
+    await client.send_command("lovelace/config/save", **save_payload)
+    return {"saved": True, "url_path": url_path, "view_index": view_index}
 
 
 @mcp.tool()
@@ -153,6 +245,16 @@ async def delete_dashboard(dashboard_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+async def upload_image(file_path: str) -> dict[str, Any]:
+    """Upload a local image file to Home Assistant for use as a dashboard background or card image.
+
+    Args:
+        file_path: Path to a local image file (e.g. .jpg, .png, .webp).
+    """
+    return await _client().upload_image(file_path)
+
+
+@mcp.tool()
 async def list_lovelace_resources() -> list[dict[str, Any]]:
     """List registered Lovelace custom card resources (JS modules and CSS)."""
     result = await _client().send_command("lovelace/resources")
@@ -172,7 +274,8 @@ async def ws_command(
         payload: Optional extra fields for the command.
     """
     extra = payload or {}
-    return await _client().send_command(command_type, **extra)
+    result = await _client().send_command(command_type, **extra)
+    return _guard_large_result(result)
 
 
 def main() -> None:
