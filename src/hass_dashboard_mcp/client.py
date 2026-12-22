@@ -103,21 +103,24 @@ class HassClient:
                     raise HassWebSocketError(f"{command_type} failed [{code}]: {err_msg}")
                 return resp.get("result")
 
-    async def upload_image(self, file_path: str) -> dict[str, Any]:
-        """Upload a local image file to Home Assistant via /api/image/upload."""
-        resolved = Path(file_path).expanduser().resolve()
-        if not resolved.is_file():
-            raise FileNotFoundError(f"Image file not found: {resolved}")
-
-        data = resolved.read_bytes()
-        mime_type, _ = mimetypes.guess_type(resolved.name)
-        mime_type = mime_type or "application/octet-stream"
+    async def upload_image_bytes(
+        self,
+        data: bytes,
+        filename: str,
+        mime_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload raw image bytes to Home Assistant via /api/image/upload."""
+        safe_name = Path(filename).name or "image.bin"
+        resolved_mime = mime_type
+        if not resolved_mime:
+            resolved_mime, _ = mimetypes.guess_type(safe_name)
+        resolved_mime = resolved_mime or "application/octet-stream"
         boundary = f"----HassDashboardMCP{uuid.uuid4().hex}"
 
         body = (
             f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="file"; filename="{resolved.name}"\r\n'
-            f"Content-Type: {mime_type}\r\n\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+            f"Content-Type: {resolved_mime}\r\n\r\n"
         ).encode("utf-8") + data + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
         req = urllib.request.Request(
@@ -145,5 +148,48 @@ class HassClient:
         image_id = result.get("id")
         if image_id:
             result.setdefault("media_content_id", f"media-source://image_upload/{image_id}")
-            result.setdefault("media_content_type", mime_type)
+            result.setdefault("media_content_type", resolved_mime)
         return result
+
+    async def upload_image_from_url(
+        self,
+        image_url: str,
+        filename: str | None = None,
+        mime_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Download an image from an HTTP(S) URL and upload it to Home Assistant."""
+        parsed = urlparse(image_url.strip())
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError(f"Unsupported image_url scheme: {parsed.scheme!r}")
+
+        def _fetch() -> tuple[bytes, str | None]:
+            req = urllib.request.Request(image_url.strip(), method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    content_type = resp.headers.get_content_type() if resp.headers else None
+                    return resp.read(), content_type
+            except urllib.error.HTTPError as exc:
+                raise HassWebSocketError(f"Failed to fetch image_url [{exc.code}]") from exc
+            except urllib.error.URLError as exc:
+                raise HassWebSocketError(f"Failed to fetch image_url: {exc.reason}") from exc
+
+        data, fetched_mime = await asyncio.to_thread(_fetch)
+        inferred_name = filename or Path(parsed.path).name or "image"
+        resolved_mime = mime_type
+        if not resolved_mime and fetched_mime and fetched_mime != "application/octet-stream":
+            resolved_mime = fetched_mime
+        if not Path(inferred_name).suffix and resolved_mime:
+            import mimetypes as _mt
+            ext = _mt.guess_extension(resolved_mime)
+            if ext:
+                inferred_name = f"{inferred_name}{ext}"
+        return await self.upload_image_bytes(data, inferred_name, mime_type=resolved_mime)
+
+    async def upload_image(self, file_path: str) -> dict[str, Any]:
+        """Upload a local image file to Home Assistant via /api/image/upload."""
+        resolved = Path(file_path).expanduser().resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Image file not found: {resolved}")
+
+        data = resolved.read_bytes()
+        return await self.upload_image_bytes(data, resolved.name)

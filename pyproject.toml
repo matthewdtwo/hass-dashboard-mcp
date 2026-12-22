@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Local MCP server for managing Home Assistant Lovelace dashboards via the WebSocket API"
 requires-python = ">=3.11"
 dependencies = [
+    "jsonpatch>=1.33",
     "mcp>=1.0.0",
     "websockets>=13.0",
 ]
